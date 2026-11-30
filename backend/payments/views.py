@@ -1,394 +1,329 @@
-import json
-import hmac
-import hashlib
-import calendar
 import csv
-from django.http import HttpResponse
-from django.utils import timezone
-from django.db.models import Sum, F
-from django.conf import settings
-from django.views.decorators.csrf import csrf_exempt
-from django.utils.decorators import method_decorator
+import logging
+from datetime import datetime, timedelta
+from decimal import Decimal
 
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import status, permissions, generics, serializers
-from finance.models import Transaction, TransactionAllocation, OfferingCategory
-from .utils import trigger_mpesa_stk, generate_reference
-from django.template.loader import get_template
-from xhtml2pdf import pisa
+from django.db.models import Count, F, Q, Sum
+from django.db.models.functions import TruncWeek
+from django.http import HttpResponse, StreamingHttpResponse
+from django.utils import timezone
+from django.utils.dateparse import parse_date
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
+from rest_framework import permissions, status
 from rest_framework.generics import ListAPIView
 from rest_framework.pagination import PageNumberPagination
-from django.db.models import Q
-from .serializers import TransactionSerializer
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from finance.models import Transaction, TransactionAllocation
+from finance.serializers import InitiateGiftSerializer, TransactionSerializer
+from finance.views import member_church
+from users.permissions import IsStaffMember, scope_transactions
+
+from . import services
+from .pdf import render_receipt
+from .providers import get_provider
+
+logger = logging.getLogger('payments')
+Status = Transaction.TransactionStatus
+
+
+# ---------- Giving (members) ----------
 
 class InitiatePaymentView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
-        amount = request.data.get('amount')
-        phone = request.data.get('phone', getattr(request.user, 'phone_number', None))
-        allocations = request.data.get('allocations', {})
+        church = member_church(request.user)
+        serializer = InitiateGiftSerializer(data=request.data, context={'church': church})
+        if not serializer.is_valid():
+            errors = serializer.errors
+            first = next(iter(errors.values()))
+            message = first[0] if isinstance(first, list) and first else str(first)
+            if isinstance(message, dict):
+                message = next(iter(message.values()))[0]
+            return Response({'error': str(message), 'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
 
-        email = request.data.get('email', f"{phone}@nyamiraconference.org")
-        
-        if not amount or not phone:
-            return Response({'error': 'Amount and phone number are required'}, status=status.HTTP_400_BAD_REQUEST)
-
-        reference = generate_reference()
-        
-        # Trigger the direct STK Push
-        paystack_response = trigger_mpesa_stk(email, amount, reference, phone)
-
-        if paystack_response.get('status'):
-            church = request.user.profile.local_church if hasattr(request.user, 'profile') else None
-
-            transaction = Transaction.objects.create(
-                user=request.user,
-                local_church=church,
-                total_amount=amount,
-                phone_number=phone,
-                paystack_reference=reference,
-                email=email,
-                status='PENDING'
-            )
-
-            # Iterate through the split and create Allocation records
-            if isinstance(allocations, dict):
-                for cat_id, data in allocations.items():
-                    amt = data.get('amount') if isinstance(data, dict) else data
-                    custom_text = data.get('custom', '') if isinstance(data, dict) else ''
-
-                    if amt and float(amt) > 0:
-                        category = OfferingCategory.objects.filter(id=cat_id).first()
-                        if category:
-                            TransactionAllocation.objects.create(
-                                transaction=transaction,
-                                category=category,
-                                amount=amt,
-                                custom_description=custom_text if category.name.lower() == 'other' else None
-                            )
-
-            # Tell the frontend the push was sent
-            return Response({
-                'message': 'STK Push sent successfully', 
-                'reference': reference
-            }, status=status.HTTP_200_OK)
-        
-        # Print the error to your Django console so you know exactly why it failed
-        print("Paystack Error:", paystack_response)
-        return Response({'error': 'Failed to trigger STK Push'}, status=status.HTTP_400_BAD_REQUEST)
-
-class TransactionStatusView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, reference):
-        try:
-            transaction = Transaction.objects.get(paystack_reference=reference, user=request.user)
-            
-            # Safely build the receipt URL if the PDF has been generated
-            receipt_url = None
-            if transaction.receipt_file and hasattr(transaction.receipt_file, 'url'):
-                receipt_url = request.build_absolute_uri(transaction.receipt_file.url)
-
-            return Response({
-                'status': transaction.status,
-                'receipt_url': receipt_url
-            }, status=status.HTTP_200_OK)
-            
-        except Transaction.DoesNotExist:
-            return Response({'error': 'Transaction not found'}, status=status.HTTP_404_NOT_FOUND)
-
-@method_decorator(csrf_exempt, name='dispatch')
-class PaystackWebhookView(APIView):
-    # We don't require standard authentication since Paystack is calling it
-    authentication_classes = [] 
-    permission_classes = []
-
-    def post(self, request, *args, **kwargs):
-        paystack_signature = request.headers.get('x-paystack-signature')
-        
-        # 1. Reject if no signature is provided
-        if not paystack_signature:
-            return Response({'error': 'Missing signature'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # 2. Verify the signature using your Secret Key
-        payload = request.body
-        secret = settings.PAYSTACK_SECRET_KEY.encode('utf-8')
-        expected_signature = hmac.new(secret, payload, hashlib.sha512).hexdigest()
-
-        if expected_signature != paystack_signature:
-            return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # 3. Parse the event
-        try:
-            event_data = json.loads(payload)
-            event = event_data.get('event')
-
-            # 4. Handle a successful payment
-            if event == 'charge.success':
-                reference = event_data.get('data', {}).get('reference')
-                
-                if reference:
-                    try:
-                        # Update the transaction in the database
-                        transaction = Transaction.objects.get(paystack_reference=reference)
-                        
-                        # Idempotency check: only process if not already completed
-                        if transaction.status != 'COMPLETED':
-                            transaction.status = 'COMPLETED'
-                            transaction.save()
-                            print(f"SUCCESS: Transaction {reference} completed.")
-                        else:
-                            print(f"Transaction {reference} already processed.")
-                            
-                    except Transaction.DoesNotExist:
-                        print(f"Transaction {reference} not found in database.")
-
-            # Always return 200 OK immediately so Paystack knows you received it
-            return Response(status=status.HTTP_200_OK)
-
-        except json.JSONDecodeError:
-            return Response({'error': 'Invalid JSON'}, status=status.HTTP_400_BAD_REQUEST)
-
-
-class AnalyticsAPIView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        # 1. Base Query: Only count successful/completed transactions
-        # (If you are still testing and everything is 'PENDING', change this temporarily to 'PENDING')
-        transactions = Transaction.objects.filter(status='COMPLETED')
-
-        # 2. Scope by Role (Local Clerk vs Conference Admin)
-        if not request.user.is_superuser:
-            church = request.user.profile.local_church if hasattr(request.user, 'profile') else None
-            transactions = transactions.filter(local_church=church)
-
-        allocations = TransactionAllocation.objects.filter(transaction__in=transactions)
-
-        # 3. Aggregate KPIs
-        total_collections = transactions.aggregate(total=Sum('total_amount'))['total'] or 0
-        active_givers = transactions.values('user').distinct().count()
-
-        tithe_allocations = allocations.filter(category__name__icontains='Tithe')
-        other_allocations = allocations.exclude(category__name__icontains='Tithe')
-        
-        tithe_total = tithe_allocations.aggregate(t=Sum('amount'))['t'] or 0
-        offerings_total = other_allocations.aggregate(t=Sum('amount'))['t'] or 0
-
-        # 4. Fund Breakdown
-        # Groups allocations by category name and sums the amount
-        fund_breakdown = list(
-            allocations.values(name=F('category__name'))
-            .annotate(value=Sum('amount'))
-            .order_by('-value')
+        v = serializer.validated_data
+        tx, created = services.create_gift(
+            user=request.user,
+            church=church,
+            phone=v.get('phone') or request.user.phone_number,
+            lines=v['lines'],
+            idempotency_key=v.get('idempotency_key') or None,
+            email=request.user.email or None,
         )
-
-        # 5. Weekly Trends (Last 8 Weeks)
-        end_date = timezone.now()
-        weekly_data = []
-        
-        for i in range(8, 0, -1):
-            week_start = end_date - timezone.timedelta(weeks=i)
-            week_end = end_date - timezone.timedelta(weeks=i-1)
-            
-            week_txs = transactions.filter(created_at__gte=week_start, created_at__lt=week_end)
-            week_allocs = TransactionAllocation.objects.filter(transaction__in=week_txs)
-            
-            w_tithe = week_allocs.filter(category__name__icontains='Tithe').aggregate(t=Sum('amount'))['t'] or 0
-            w_offering = week_allocs.exclude(category__name__icontains='Tithe').aggregate(t=Sum('amount'))['t'] or 0
-            
-            # e.g., 'W34' for week 34
-            week_label = f"W{week_start.isocalendar()[1]}"
-            
-            weekly_data.append({
-                'time': week_label,
-                'tithe': float(w_tithe),
-                'offering': float(w_offering)
-            })
-
+        if created:
+            result = services.start_payment(tx)
+            if not result.ok:
+                return Response(
+                    {'error': tx.failure_reason, 'reference': tx.paystack_reference, 'status': tx.status},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
         return Response({
-            'kpis': {
-                'total': float(total_collections),
-                'tithe': float(tithe_total),
-                'offerings': float(offerings_total),
-                'members': active_givers,
-                'growth': 0 # To be calculated against previous year later
-            },
-            'fund_breakdown': fund_breakdown,
-            'weekly_data': weekly_data
+            'message': 'STK Push sent successfully',
+            'reference': tx.paystack_reference,
+            'status': tx.status,
+            'amount': str(tx.total_amount),
+            'phone_number': tx.phone_number,
         })
 
-class StandardResultsSetPagination(PageNumberPagination):
-    page_size = 10
-    page_size_query_param = 'page_size'
-    max_page_size = 100
 
-class TransactionListView(ListAPIView):
-    serializer_class = TransactionSerializer
-    permission_classes = [permissions.IsAuthenticated]
-    pagination_class = StandardResultsSetPagination
-
-    def get_queryset(self):
-        # 1. RBAC Enforcement
-        if self.request.user.is_superuser:
-            queryset = Transaction.objects.all().order_by('-created_at')
-        else:
-            church = self.request.user.profile.local_church if hasattr(self.request.user, 'profile') else None
-            queryset = Transaction.objects.filter(local_church=church).order_by('-created_at')
-
-        # 2. Search by reference or phone
-        search = self.request.query_params.get('search', None)
-        if search:
-            queryset = queryset.filter(
-                Q(paystack_reference__icontains=search) | 
-                Q(phone_number__icontains=search)
-            )
-
-        # 3. Filter by Status
-        status_param = self.request.query_params.get('status', None)
-        if status_param and status_param != 'ALL':
-            queryset = queryset.filter(status=status_param)
-
-        return queryset
-
-class TransactionExportCSVView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        # 1. RBAC Enforcement
-        if request.user.is_superuser:
-            queryset = Transaction.objects.all().order_by('-created_at')
-        else:
-            church = request.user.profile.local_church if hasattr(request.user, 'profile') else None
-            queryset = Transaction.objects.filter(local_church=church).order_by('-created_at')
-
-        # 2. Apply active filters
-        search = request.query_params.get('search', None)
-        if search:
-            queryset = queryset.filter(
-                Q(paystack_reference__icontains=search) | 
-                Q(phone_number__icontains=search)
-            )
-
-        status_param = request.query_params.get('status', None)
-        if status_param and status_param != 'ALL':
-            transactions = transactions.filter(status=status_param)
-
-        # 3. Setup CSV Response
-        response = HttpResponse(content_type='text/csv')
-        response['Content-Disposition'] = 'attachment; filename="transactions.csv"'
-        
-        writer = csv.writer(response)
-        writer.writerow(['Reference', 'Date', 'Member', 'Phone', 'Church', 'Category', 'Amount (KES)', 'Status'])
-        
-        for t in transactions:
-            member = f"{t.user.profile.first_name} {t.user.profile.last_name}" if hasattr(t.user, 'profile') else "Guest"
-            church = t.user.profile.church.name if hasattr(t.user.profile, 'church') and t.user.profile.church else ""
-            category = ", ".join([alloc.category.name for alloc in t.allocations.all()])
-            
-            writer.writerow([
-                t.paystack_reference,
-                t.created_at.strftime('%Y-%m-%d %H:%M:%S'),
-                member,
-                t.phone_number,
-                church,
-                category,
-                t.total_amount,
-                t.status
-            ])
-            
-        return response
+class TransactionStatusView(APIView):
+    def get(self, request, reference):
+        tx = Transaction.objects.filter(paystack_reference=reference, user=request.user).first()
+        if not tx:
+            return Response({'error': 'Transaction not found'}, status=status.HTTP_404_NOT_FOUND)
+        tx = services.maybe_verify_pending(tx)
+        return Response({
+            'status': tx.status,
+            'reference': tx.paystack_reference,
+            'mpesa_receipt_number': tx.mpesa_receipt_number,
+            'failure_reason': tx.failure_reason,
+            'paid_at': tx.paid_at,
+        })
 
 
 class ReceiptDownloadView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
     def get(self, request, reference):
-        try:
-            # Ensure the user only accesses their own receipt
-            transaction = Transaction.objects.get(paystack_reference=reference, user=request.user)
-            
-            if transaction.status != 'COMPLETED':
-                return HttpResponse("Transaction not completed", status=400)
+        tx = (
+            Transaction.objects.select_related('local_church__district', 'user__profile')
+            .filter(paystack_reference=reference, user=request.user)
+            .first()
+        )
+        if not tx:
+            return HttpResponse('Transaction not found', status=404)
+        if tx.status != Status.COMPLETED:
+            return HttpResponse('Transaction not completed', status=400)
+        response = HttpResponse(render_receipt(tx), content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="NC_Receipt_{reference}.pdf"'
+        return response
 
-            template = get_template('receipts/receipt_template.html')
-            
-            # Helper to safely format numbers or empty if 0
-            def fmt(val):
-                return f"{val:,.2f}" if val else ""
-            
-            # Map allocations
-            amounts = {'tithe': '', 'combinedOffering': '', 'campMeeting': '', 'others': '', 'total': fmt(transaction.total_amount)}
-            for alloc in transaction.allocations.all():
-                c_name = alloc.category.name.lower()
-                if 'tithe' in c_name:
-                    amounts['tithe'] = fmt(alloc.amount)
-                elif 'camp' in c_name:
-                    amounts['campMeeting'] = fmt(alloc.amount)
-                elif 'combined' in c_name or 'offering' in c_name:
-                    amounts['combinedOffering'] = fmt(alloc.amount)
-                else:
-                    others_val = float(amounts['others'].replace(',', '')) if amounts['others'] else 0.0
-                    amounts['others'] = fmt(others_val + float(alloc.amount))
 
-            import os
-            logo_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'web-admin', 'public', 'logo.png')
-            
-            try:
-                from num2words import num2words
-                amount_words = num2words(transaction.total_amount, lang='en').upper() + " SHILLINGS"
-            except ImportError:
-                amount_words = str(transaction.total_amount)
-            
-            member_name = f"{transaction.user.profile.first_name} {transaction.user.profile.last_name}".strip() if hasattr(transaction.user, 'profile') else "Guest"
-            church_name = transaction.user.profile.local_church.name if (hasattr(transaction.user, 'profile') and transaction.user.profile.local_church) else "Unassigned"
-            
-            context = {
-                'logo_path': 'file://' + logo_path.replace('\\', '/'),
-                'referenceNumber': transaction.paystack_reference,
-                'memberName': member_name,
-                'amounts': amounts,
-                'amountInWords': amount_words,
-                'churchName': church_name,
-                'treasurerName': 'System Generated',
-                'date': transaction.created_at.strftime('%d-%b-%Y')
-            }
-            html = template.render(context)
-            
-            # Create the HTTP response with PDF headers
-            response = HttpResponse(content_type='application/pdf')
-            # 'inline' allows the browser to display it in an iframe
-            response['Content-Disposition'] = f'inline; filename="NC_Receipt_{reference}.pdf"'
-            
-            # Generate PDF directly into the response
-            pisa_status = pisa.CreatePDF(html, dest=response)
-            
-            if pisa_status.err:
-                return HttpResponse('Error generating PDF', status=500)
+@method_decorator(csrf_exempt, name='dispatch')
+class PaystackWebhookView(APIView):
+    """The gateway calls this. We check the signature, then re-read the true state
+    with the gateway's verify API before changing anything."""
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        reference = get_provider('paystack').webhook_reference(request)
+        if reference is None:
+            return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
+        tx = Transaction.objects.filter(paystack_reference=reference).first()
+        if not tx:
+            logger.warning('Webhook for unknown reference %s', reference)
+            return Response(status=status.HTTP_200_OK)
+        services.verify_and_apply(tx)
+        return Response(status=status.HTTP_200_OK)
+
+
+# ---------- Staff: filters shared by list, export and analytics ----------
+
+def staff_transactions(request, default_status=None):
+    qs = scope_transactions(request.user, Transaction.objects.all())
+    p = request.query_params
+
+    status_param = p.get('status') or default_status
+    if status_param and status_param != 'ALL':
+        qs = qs.filter(status=status_param)
+
+    search = (p.get('search') or '').strip()
+    if search:
+        qs = qs.filter(
+            Q(paystack_reference__icontains=search)
+            | Q(mpesa_receipt_number__icontains=search)
+            | Q(phone_number__icontains=search)
+            | Q(user__profile__first_name__icontains=search)
+            | Q(user__profile__last_name__icontains=search)
+        )
+
+    for key, field in (('church_id', 'local_church_id'), ('district_id', 'local_church__district_id'), ('station_id', 'local_church__district__station_id')):
+        if p.get(key, '').isdigit():
+            qs = qs.filter(**{field: int(p[key])})
+
+    date_from, date_to = parse_date(p.get('date_from') or ''), parse_date(p.get('date_to') or '')
+    if date_from:
+        qs = qs.filter(created_at__date__gte=date_from)
+    if date_to:
+        qs = qs.filter(created_at__date__lte=date_to)
+    return qs
+
+
+class StaffPagination(PageNumberPagination):
+    page_size = 10  # the admin table computes pages from this
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+class TransactionListView(ListAPIView):
+    serializer_class = TransactionSerializer
+    permission_classes = [IsStaffMember]
+    pagination_class = StaffPagination
+
+    def get_queryset(self):
+        return (
+            staff_transactions(self.request)
+            .select_related('local_church__district__station', 'user__profile')
+            .prefetch_related('allocations__category')
+            .order_by('-created_at')
+        )
+
+
+EXPORT_HEADER = [
+    'Reference', 'M-Pesa code', 'Created', 'Paid at', 'Member', 'Phone',
+    'Church', 'District', 'Station', 'Fund', 'Fund kind', 'Accounting code', 'Description',
+    'Fund amount (KES)', 'Transaction total (KES)', 'Status',
+]
+
+
+def export_rows(qs):
+    allocations = (
+        TransactionAllocation.objects.filter(transaction__in=qs)
+        .select_related('category', 'transaction__local_church__district__station', 'transaction__user__profile')
+        .order_by('-transaction__created_at', 'transaction_id', 'id')
+    )
+    for a in allocations.iterator(chunk_size=500):
+        t = a.transaction
+        church = t.local_church
+        profile = getattr(t.user, 'profile', None) if t.user else None
+        yield [
+            t.paystack_reference,
+            t.mpesa_receipt_number,
+            timezone.localtime(t.created_at).strftime('%Y-%m-%d %H:%M'),
+            timezone.localtime(t.paid_at).strftime('%Y-%m-%d %H:%M') if t.paid_at else '',
+            profile.full_name if profile else '',
+            t.phone_number,
+            church.name if church else '',
+            church.district.name if church else '',
+            church.district.station.name if church else '',
+            a.category.name,
+            a.category.kind,
+            a.category.accounting_code,
+            a.custom_description or '',
+            a.amount,
+            t.total_amount,
+            t.status,
+        ]
+
+
+class _Echo:
+    def write(self, value):
+        return value
+
+
+class TransactionExportCSVView(APIView):
+    """GET /api/transactions/export/?format=csv|xlsx&status=&search=&date_from=&date_to=
+    One row per fund allocation, so totals per fund add up in a spreadsheet."""
+    permission_classes = [IsStaffMember]
+
+    def get(self, request):
+        qs = staff_transactions(request)
+        fmt = request.query_params.get('file', request.query_params.get('format', 'csv'))
+        stamp = timezone.localtime().strftime('%Y%m%d-%H%M')
+
+        if fmt == 'xlsx':
+            from openpyxl import Workbook
+            wb = Workbook(write_only=True)
+            ws = wb.create_sheet('Transactions')
+            ws.append(EXPORT_HEADER)
+            for row in export_rows(qs):
+                ws.append([float(c) if isinstance(c, Decimal) else c for c in row])
+            from io import BytesIO
+            buf = BytesIO()
+            wb.save(buf)
+            response = HttpResponse(buf.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            response['Content-Disposition'] = f'attachment; filename="transactions-{stamp}.xlsx"'
             return response
-            
-        except Transaction.DoesNotExist:
-            return HttpResponse("Transaction not found", status=404)
 
-class CategorySerializer(serializers.ModelSerializer):
-    class Meta:
-        model = OfferingCategory
-        fields = ['id', 'name', 'description', 'is_active']
+        writer = csv.writer(_Echo())
+        def stream():
+            yield '﻿'  # so Excel opens it as UTF-8
+            yield writer.writerow(EXPORT_HEADER)
+            for row in export_rows(qs):
+                yield writer.writerow(row)
+        response = StreamingHttpResponse(stream(), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="transactions-{stamp}.csv"'
+        return response
 
-class IsSuperUserOrReadOnly(permissions.BasePermission):
-    def has_permission(self, request, view):
-        if request.method in permissions.SAFE_METHODS:
-            return request.user and request.user.is_authenticated
-        return request.user and request.user.is_superuser
+    # DRF would otherwise treat ?format= as a renderer choice.
+    def perform_content_negotiation(self, request, force=False):
+        return super().perform_content_negotiation(request, force=True)
 
-class CategoryListCreateView(generics.ListCreateAPIView):
-    queryset = OfferingCategory.objects.all().order_by('id')
-    serializer_class = CategorySerializer
-    permission_classes = [IsSuperUserOrReadOnly]
 
-class CategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = OfferingCategory.objects.all()
-    serializer_class = CategorySerializer
-    permission_classes = [IsSuperUserOrReadOnly]
+# ---------- Staff: dashboard ----------
+
+class AnalyticsAPIView(APIView):
+    """GET /api/analytics/?date_from=&date_to=&station_id=&district_id=&church_id="""
+    permission_classes = [IsStaffMember]
+
+    def get(self, request):
+        completed = staff_transactions(request, default_status=Status.COMPLETED).filter(status=Status.COMPLETED)
+        allocations = TransactionAllocation.objects.filter(transaction__in=completed)
+
+        total = completed.aggregate(t=Sum('total_amount'))['t'] or Decimal('0')
+        tithe = allocations.filter(category__kind='TITHE').aggregate(t=Sum('amount'))['t'] or Decimal('0')
+        givers = completed.values('user').distinct().count()
+
+        # Growth: this period against the same-length period just before it.
+        p = request.query_params
+        date_to = parse_date(p.get('date_to') or '') or timezone.localdate()
+        date_from = parse_date(p.get('date_from') or '') or (date_to - timedelta(days=29))
+        span = (date_to - date_from).days + 1
+        base = scope_transactions(request.user, Transaction.objects.filter(status=Status.COMPLETED))
+        current = base.filter(created_at__date__range=(date_from, date_to)).aggregate(t=Sum('total_amount'))['t'] or Decimal('0')
+        previous = base.filter(
+            created_at__date__range=(date_from - timedelta(days=span), date_from - timedelta(days=1))
+        ).aggregate(t=Sum('total_amount'))['t'] or Decimal('0')
+        growth = round(float((current - previous) / previous * 100), 1) if previous else 0
+
+        fund_breakdown = [
+            {'name': r['name'], 'value': float(r['value'])}
+            for r in allocations.values(name=F('category__name')).annotate(value=Sum('amount')).order_by('-value')
+        ]
+
+        def breakdown(field_id, field_name, limit=None):
+            rows = (
+                completed.values(group_id=F(field_id), group_name=F(field_name))
+                .annotate(value=Sum('total_amount'), gifts=Count('id'))
+                .order_by('-value')
+            )
+            rows = rows[:limit] if limit else rows
+            return [{'id': r['group_id'], 'name': r['group_name'] or 'Unassigned', 'value': float(r['value']), 'gifts': r['gifts']} for r in rows]
+
+        # Weekly trend for the last 8 weeks, in two grouped queries.
+        start = timezone.now() - timedelta(weeks=8)
+        weekly = (
+            allocations.filter(transaction__created_at__gte=start)
+            .annotate(week=TruncWeek('transaction__created_at'))
+            .values('week', 'category__kind')
+            .annotate(total=Sum('amount'))
+        )
+        weeks = {}
+        for row in weekly:
+            key = row['week'].date() if isinstance(row['week'], datetime) else row['week']
+            bucket = weeks.setdefault(key, {'tithe': 0.0, 'offering': 0.0})
+            bucket['tithe' if row['category__kind'] == 'TITHE' else 'offering'] += float(row['total'])
+        weekly_data = []
+        first_monday = (timezone.localdate() - timedelta(days=timezone.localdate().weekday())) - timedelta(weeks=7)
+        for i in range(8):
+            wk = first_monday + timedelta(weeks=i)
+            bucket = weeks.get(wk, {'tithe': 0.0, 'offering': 0.0})
+            weekly_data.append({'time': f"W{wk.isocalendar()[1]}", 'week_start': wk.isoformat(), **bucket})
+
+        return Response({
+            'kpis': {
+                'total': float(total),
+                'tithe': float(tithe),
+                'offerings': float(total - tithe),
+                'members': givers,
+                'growth': growth,
+            },
+            'fund_breakdown': fund_breakdown,
+            'weekly_data': weekly_data,
+            'station_breakdown': breakdown('local_church__district__station_id', 'local_church__district__station__name'),
+            'district_breakdown': breakdown('local_church__district_id', 'local_church__district__name'),
+            'church_breakdown': breakdown('local_church_id', 'local_church__name', limit=20),
+            'pending_count': staff_transactions(request, default_status='ALL').filter(status=Status.PENDING).count(),
+            'review_count': staff_transactions(request, default_status='ALL').filter(status=Status.REVIEW).count(),
+        })

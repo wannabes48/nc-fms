@@ -1,278 +1,324 @@
-from rest_framework import generics, permissions, status, serializers, viewsets
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from django.contrib.auth import get_user_model, authenticate
-from rest_framework.authtoken.models import Token
-from .models import MemberProfile, Station, District, LocalChurch
-from .serializers import StationSerializer, DistrictSerializer, LocalChurchSerializer
-from django.db import transaction
+import logging
 
-# Custom permission: Anyone can read, only superusers can write
-class IsSuperUserOrReadOnly(permissions.BasePermission):
-    def has_permission(self, request, view):
-        if request.method in permissions.SAFE_METHODS:
-            return True
-        return request.user and request.user.is_superuser
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Q
+from rest_framework import permissions, serializers, status, viewsets
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+
+from users.audit import AuditedModelMixin, record, snapshot
+from users.authentication import issue_token
+from users.models import StaffRole
+from users.permissions import IsConferenceAdmin, ReadOnlyOrConferenceAdmin, get_role
+from users.phone import InvalidPhoneNumber, format_phone_local, normalize_phone
+
+from .models import District, LocalChurch, MemberProfile, Station
+from .serializers import DistrictSerializer, LocalChurchSerializer, StationSerializer
+
+logger = logging.getLogger('users')
+User = get_user_model()
+
+
+# ---------- Member sign-in (OTP) ----------
 
 class RequestOTPView(APIView):
-    permission_classes = [] # Allow anonymous access
+    permission_classes = [permissions.AllowAny]
     authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'otp_request'
 
     def post(self, request):
-        phone = request.data.get('phone_number')
-        if not phone:
-            return Response({'error': 'Phone number required'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            phone = normalize_phone(request.data.get('phone_number'))
+        except InvalidPhoneNumber as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        User = get_user_model()
-        # FIX: Use phone_number instead of username
         user, created = User.objects.get_or_create(phone_number=phone)
         if created:
             user.set_unusable_password()
             user.save()
-        
-        # In production, you would trigger an SMS API here.
-        print(f"DEVELOPMENT: OTP for {phone} is 1234")
-        
-        return Response({'message': 'OTP Sent successfully'}, status=status.HTTP_200_OK)
+        if not user.is_active:
+            return Response({'error': 'This account has been disabled. Contact your church clerk.'}, status=status.HTTP_403_FORBIDDEN)
+
+        # No SMS provider yet: every code is settings.OTP_TEST_CODE.
+        logger.info('OTP requested for %s', phone)
+        return Response({'message': 'Code sent', 'phone_number': phone, 'is_new': created})
+
 
 class VerifyOTPView(APIView):
-    permission_classes = []
+    permission_classes = [permissions.AllowAny]
     authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'otp_verify'
 
     def post(self, request):
-        phone = request.data.get('phone_number')
-        otp = request.data.get('otp')
-        
-        # Accept '1234' as the universal testing OTP
-        if otp == '1234':
-            try:
-                User = get_user_model()
-                user = User.objects.get(phone_number=phone)
-                # Generate or retrieve the user's permanent API token
-                token, _ = Token.objects.get_or_create(user=user)
-                return Response({'token': token.key}, status=status.HTTP_200_OK)
-            except Exception as e:
-                return Response({'error': str(e)}, status=status.HTTP_404_NOT_FOUND)
-        
-        return Response({'error': 'Invalid OTP'}, status=status.HTTP_400_BAD_REQUEST)
-    
-class StationViewSet(viewsets.ModelViewSet):
-    queryset = Station.objects.all().order_by('name')
-    serializer_class = StationSerializer
-    permission_classes = [IsSuperUserOrReadOnly]
-
-class DistrictViewSet(viewsets.ModelViewSet):
-    queryset = District.objects.all().order_by('name')
-    serializer_class = DistrictSerializer
-    permission_classes = [IsSuperUserOrReadOnly]
-    
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        # Allow the frontend to filter: /api/districts/?station_id=1
-        station_id = self.request.query_params.get('station_id')
-        if station_id:
-            queryset = queryset.filter(station_id=station_id)
-        return queryset
-
-class LocalChurchViewSet(viewsets.ModelViewSet):
-    queryset = LocalChurch.objects.all().order_by('name')
-    serializer_class = LocalChurchSerializer
-    permission_classes = [IsSuperUserOrReadOnly]
-    
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        # Allow the frontend to filter: /api/churches/?district_id=1
-        district_id = self.request.query_params.get('district_id')
-        if district_id:
-            queryset = queryset.filter(district_id=district_id)
-        return queryset
-
-
-
-class StaffLoginView(APIView):
-    permission_classes = []
-    authentication_classes = []
-
-    def post(self, request):
-        email = request.data.get('email')
-        password = request.data.get('password')
-
-        User = get_user_model()
         try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            user = None
+            phone = normalize_phone(request.data.get('phone_number'))
+        except InvalidPhoneNumber as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        if user and user.check_password(password) and user.is_staff:
-            token, _ = Token.objects.get_or_create(user=user)
-            
-            # Determine role for Next.js RBAC
-            role = 'CONFERENCE_ADMIN' if user.is_superuser else 'LOCAL_CLERK'
-            
-            try:
-                church_name = user.profile.local_church.name if user.profile.local_church else None
-            except Exception:
-                church_name = None
+        if str(request.data.get('otp', '')).strip() != settings.OTP_TEST_CODE:
+            return Response({'error': "That code didn't match. Try again."}, status=status.HTTP_400_BAD_REQUEST)
 
-            return Response({
-                'token': token.key,
-                'role': role,
-                'name': user.get_full_name() or user.phone_number,
-                'church': church_name
-            }, status=status.HTTP_200_OK)
-        
-        return Response({'error': 'Invalid credentials or not a staff member'}, status=status.HTTP_401_UNAUTHORIZED)
+        user = User.objects.filter(phone_number=phone, is_active=True).first()
+        if not user:
+            return Response({'error': 'Request a new code first.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not user.is_verified:
+            user.is_verified = True
+            user.save(update_fields=['is_verified'])
+        profile, _ = MemberProfile.objects.get_or_create(user=user)
+        token = issue_token(user)
+        return Response({
+            'token': token.key,
+            'needs_name': not profile.full_name,
+            'needs_church': profile.local_church_id is None,
+        })
+
+
+# ---------- Member profile ----------
+
+def profile_payload(profile):
+    church = profile.local_church
+    return {
+        'first_name': profile.first_name,
+        'last_name': profile.last_name,
+        'email': profile.user.email or '',
+        'phone_number': profile.user.phone_number,
+        'phone_display': format_phone_local(profile.user.phone_number),
+        'local_church_id': church.id if church else None,
+        'local_church_name': church.name if church else None,
+        'district_name': church.district.name if church else None,
+        'station_name': church.district.station.name if church else None,
+        'sms_receipts': profile.sms_receipts,
+    }
+
+
+class ProfileUpdateSerializer(serializers.Serializer):
+    first_name = serializers.CharField(required=False, max_length=100, allow_blank=False, trim_whitespace=True)
+    last_name = serializers.CharField(required=False, max_length=100, allow_blank=False, trim_whitespace=True)
+    email = serializers.EmailField(required=False, allow_blank=True)
+    local_church_id = serializers.IntegerField(required=False)
+    sms_receipts = serializers.BooleanField(required=False)
+
+    def validate_local_church_id(self, value):
+        church = LocalChurch.objects.filter(id=value, is_active=True).first()
+        if not church:
+            raise serializers.ValidationError('That church was not found.')
+        return church
+
+
+def apply_profile_update(user, data):
+    s = ProfileUpdateSerializer(data=data, partial=True)
+    s.is_valid(raise_exception=True)
+    v = s.validated_data
+    profile, _ = MemberProfile.objects.get_or_create(user=user)
+    for field in ('first_name', 'last_name', 'sms_receipts'):
+        if field in v:
+            setattr(profile, field, v[field])
+    if 'local_church_id' in v:
+        profile.local_church = v['local_church_id']
+    profile.save()
+    if 'email' in v:
+        user.email = v['email']
+        user.save(update_fields=['email'])
+    return profile
+
 
 class MemberProfileView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
     def get(self, request):
-        profile, _ = MemberProfile.objects.get_or_create(user = request.user)
-        return Response({
-            'first_name': profile.first_name,
-            'last_name': profile.last_name,
-            'local_church_name': profile.local_church.name if profile.local_church else None,
-            'phone_number': profile.user.phone_number,
-            'local_church_id': profile.local_church.id if profile.local_church else 'Not assigned',
-        }, status=status.HTTP_200_OK)
+        profile, _ = MemberProfile.objects.select_related('local_church__district__station', 'user').get_or_create(user=request.user)
+        return Response(profile_payload(profile))
 
     def patch(self, request):
-        profile, _ = MemberProfile.objects.get_or_create(user=request.user)
-        first_name = request.data.get('first_name')
-        last_name = request.data.get('last_name')
-        
-        if first_name is not None:
-            profile.first_name = first_name
-        if last_name is not None:
-            profile.last_name = last_name
-        profile.save()
+        profile = apply_profile_update(request.user, request.data)
+        return Response(profile_payload(profile))
 
-        return Response({'message': 'Profile updated successfully'}, status=status.HTTP_200_OK)
 
 class UpdateProfileView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    """Kept for the web member pages. Same as PATCH /api/auth/profile/."""
 
     def patch(self, request):
-        user = request.user
-        first_name = request.data.get('first_name')
-        last_name = request.data.get('last_name')
-        local_church_id = request.data.get('local_church_id')
-        
-        if first_name:
-            user.first_name = first_name
-        if last_name:
-            user.last_name = last_name
-        user.save()
-        
-        from .models import MemberProfile
-        profile, created = MemberProfile.objects.get_or_create(user=user)
-        
-        if first_name:
-            profile.first_name = first_name
-        if last_name:
-            profile.last_name = last_name
-        if first_name and last_name:
-            profile.full_name = f"{first_name} {last_name}"
-            
-        if local_church_id:
-            profile.local_church_id = local_church_id
-            
-        profile.save()
-        
-        return Response({'message': 'Profile updated successfully'})
+        profile = apply_profile_update(request.user, request.data)
+        return Response({'message': 'Profile updated successfully', **profile_payload(profile)})
+
 
 class UpdateMemberChurchView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
     def patch(self, request):
-        church_id = request.data.get('local_church_id')
-        if not church_id:
+        if not request.data.get('local_church_id'):
             return Response({'error': 'Local church ID is required'}, status=status.HTTP_400_BAD_REQUEST)
+        profile = apply_profile_update(request.user, {'local_church_id': request.data.get('local_church_id')})
+        return Response({'message': 'Local church updated successfully', 'church_name': profile.local_church.name})
 
+
+# ---------- Organisation (Station > District > Church) ----------
+
+class StationViewSet(AuditedModelMixin, viewsets.ModelViewSet):
+    queryset = Station.objects.all().order_by('name')
+    serializer_class = StationSerializer
+    permission_classes = [ReadOnlyOrConferenceAdmin]
+    pagination_class = None
+
+
+class DistrictViewSet(AuditedModelMixin, viewsets.ModelViewSet):
+    queryset = District.objects.select_related('station').order_by('name')
+    serializer_class = DistrictSerializer
+    permission_classes = [ReadOnlyOrConferenceAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        station_id = self.request.query_params.get('station_id')
+        if station_id:
+            qs = qs.filter(station_id=station_id)
+        return qs
+
+
+class LocalChurchViewSet(AuditedModelMixin, viewsets.ModelViewSet):
+    """GET /api/churches/?q=nyam&district_id=&station_id= — the full list, for search-as-you-type."""
+    queryset = LocalChurch.objects.select_related('district__station').order_by('name')
+    serializer_class = LocalChurchSerializer
+    permission_classes = [ReadOnlyOrConferenceAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        params = self.request.query_params
+        if get_role(self.request.user) is None:
+            qs = qs.filter(is_active=True)
+        if params.get('district_id'):
+            qs = qs.filter(district_id=params['district_id'])
+        if params.get('station_id'):
+            qs = qs.filter(district__station_id=params['station_id'])
+        if params.get('q'):
+            q = params['q'].strip()
+            qs = qs.filter(Q(name__icontains=q) | Q(district__name__icontains=q) | Q(district__station__name__icontains=q))
+        return qs
+
+
+# ---------- Staff ----------
+
+class StaffLoginView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'staff_login'
+
+    def post(self, request):
+        email = (request.data.get('email') or '').strip()
+        password = request.data.get('password') or ''
+        user = User.objects.filter(email__iexact=email, is_active=True).first() if email else None
+
+        role = get_role(user) if user and user.check_password(password) else None
+        if not role:
+            return Response({'error': 'Invalid credentials or not a staff member'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        token = issue_token(user)
+        staff_role = getattr(user, 'staff_role', None)
+        profile = getattr(user, 'profile', None)
+        return Response({
+            'token': token.key,
+            'role': role,
+            'name': (profile.full_name if profile else '') or user.email or user.phone_number,
+            'church': staff_role.scope_name if staff_role else settings.CONFERENCE_NAME,
+            'district_id': staff_role.district_id if staff_role else None,
+            'church_id': staff_role.church_id if staff_role else None,
+        })
+
+
+class StaffCreateSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=100)
+    last_name = serializers.CharField(max_length=100)
+    email = serializers.EmailField()
+    phone_number = serializers.CharField()
+    password = serializers.CharField(min_length=8, write_only=True)
+    role = serializers.ChoiceField(choices=StaffRole.Role.choices)
+    church_id = serializers.IntegerField(required=False, allow_null=True)
+    district_id = serializers.IntegerField(required=False, allow_null=True)
+
+    def to_internal_value(self, data):
+        # The admin form sends "" for scope fields that don't apply to the role.
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
+        for key in ('church_id', 'district_id'):
+            if data.get(key) == '':
+                data[key] = None
+        return super().to_internal_value(data)
+
+    def validate_phone_number(self, value):
         try:
-            church = LocalChurch.objects.get(id=church_id, is_active=True)
-            from .models import MemberProfile
-            profile, _ = MemberProfile.objects.get_or_create(user=request.user)
-            profile.local_church = church
-            profile.save()
+            return normalize_phone(value)
+        except InvalidPhoneNumber as exc:
+            raise serializers.ValidationError(str(exc))
 
-            return Response({
-                'message': 'Local church updated successfully',
-                'church_name': church.name
-            }, status=status.HTTP_200_OK)
-        except LocalChurch.DoesNotExist:
-            return Response({'error': 'Church not found'}, status=status.HTTP_404_NOT_FOUND)
+    def validate(self, attrs):
+        role = attrs['role']
+        church_id = attrs.get('church_id') or None
+        district_id = attrs.get('district_id') or None
+        if role == StaffRole.Role.LOCAL_CLERK:
+            if not church_id or not LocalChurch.objects.filter(id=church_id).exists():
+                raise serializers.ValidationError({'church_id': 'Choose the church this clerk serves.'})
+            district_id = None
+        elif role == StaffRole.Role.DISTRICT_PASTOR:
+            if not district_id or not District.objects.filter(id=district_id).exists():
+                raise serializers.ValidationError({'district_id': 'Choose the district this pastor serves.'})
+            church_id = None
+        else:
+            church_id = district_id = None
+        if User.objects.filter(email__iexact=attrs['email']).exclude(phone_number=attrs['phone_number']).exists():
+            raise serializers.ValidationError({'email': 'Another account already uses this email.'})
+        attrs['church_id'], attrs['district_id'] = church_id, district_id
+        return attrs
 
-
-class LocalChurchSerializer(serializers.ModelSerializer):
-    district_name = serializers.CharField(source='district.name', read_only=True)
-    station_name = serializers.CharField(source='district.station.name', read_only=True)
-    
-    class Meta:
-        model = LocalChurch
-        fields = ['id', 'name', 'district', 'district_name', 'station_name', 'is_active']
-
-User = get_user_model()
 
 class StaffUserManagementView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsConferenceAdmin]
 
     def get(self, request):
-        if not request.user.is_superuser:
-            return Response({'error': 'Unauthorized'}, status=status.HTTP_403_FORBIDDEN)
-        
-        staff = User.objects.filter(is_staff=True).select_related('profile__local_church')
+        staff = User.objects.filter(is_staff=True).select_related(
+            'profile', 'staff_role__church', 'staff_role__district'
+        ).order_by('-is_superuser', 'email')
         data = []
         for s in staff:
             profile = getattr(s, 'profile', None)
+            staff_role = getattr(s, 'staff_role', None)
             data.append({
                 'id': s.id,
                 'phone_number': s.phone_number,
                 'email': s.email,
                 'first_name': profile.first_name if profile else '',
                 'last_name': profile.last_name if profile else '',
-                'role': 'CONFERENCE_ADMIN' if s.is_superuser else 'LOCAL_CLERK',
-                'church_name': profile.local_church.name if profile and profile.local_church else 'Conference HQ',
-                'is_active': s.is_active
+                'role': get_role(s) or 'NONE',
+                'church_name': staff_role.scope_name if staff_role else settings.CONFERENCE_NAME,
+                'church_id': staff_role.church_id if staff_role else None,
+                'district_id': staff_role.district_id if staff_role else None,
+                'is_active': s.is_active,
             })
-        return Response(data, status=status.HTTP_200_OK)
+        return Response(data)
 
     def post(self, request):
-        if not request.user.is_superuser:
-            return Response({'error': 'Unauthorized'}, status=status.HTTP_403_FORBIDDEN)
+        s = StaffCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        with transaction.atomic():
+            user, _ = User.objects.get_or_create(phone_number=v['phone_number'])
+            user.email = v['email']
+            user.is_staff = True
+            user.is_superuser = v['role'] == StaffRole.Role.CONFERENCE_ADMIN
+            user.set_password(v['password'])
+            user.save()
 
-        data = request.data
-        try:
-            with transaction.atomic():
-                phone = data.get('phone_number')
-                user, created = User.objects.get_or_create(
-                    phone_number=phone,
-                    defaults={
-                        'email': data.get('email', ''),
-                        'is_staff': True,
-                        'is_superuser': (data.get('role') == 'CONFERENCE_ADMIN')
-                    }
-                )
-                
-                if not created:
-                    # Update existing user to staff
-                    user.is_staff = True
-                    user.is_superuser = (data.get('role') == 'CONFERENCE_ADMIN')
-                    if data.get('email'):
-                        user.email = data.get('email')
-                
-                user.set_password(data.get('password'))
-                user.save()
+            profile, _ = MemberProfile.objects.get_or_create(user=user)
+            profile.first_name, profile.last_name = v['first_name'], v['last_name']
+            if v['church_id'] and not profile.local_church_id:
+                profile.local_church_id = v['church_id']
+            profile.save()
 
-                church_id = data.get('church_id')
-                church = LocalChurch.objects.filter(id=church_id).first() if church_id else None
-                
-                MemberProfile.objects.create(
-                    user=user,
-                    first_name=data.get('first_name', ''),
-                    last_name=data.get('last_name', ''),
-                    local_church=church
-                )
-            return Response({'message': 'Staff created successfully'}, status=status.HTTP_201_CREATED)
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            staff_role, _ = StaffRole.objects.update_or_create(
+                user=user,
+                defaults={'role': v['role'], 'church_id': v['church_id'], 'district_id': v['district_id']},
+            )
+            record(request.user, 'create', staff_role, after=snapshot(staff_role))
+        return Response({'message': 'Staff created successfully', 'id': user.id}, status=status.HTTP_201_CREATED)

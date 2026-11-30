@@ -1,10 +1,13 @@
 from django.contrib import admin
-from .models import Station, District, LocalChurch, MemberProfile
+
+from .models import District, LocalChurch, MemberProfile, Station
+
 
 @admin.register(Station)
 class StationAdmin(admin.ModelAdmin):
     list_display = ('name', 'created_at')
     search_fields = ('name',)
+
 
 @admin.register(District)
 class DistrictAdmin(admin.ModelAdmin):
@@ -12,11 +15,13 @@ class DistrictAdmin(admin.ModelAdmin):
     list_filter = ('station',)
     search_fields = ('name', 'station__name')
 
+
 @admin.register(LocalChurch)
 class LocalChurchAdmin(admin.ModelAdmin):
     list_display = ('name', 'district', 'is_active')
-    list_filter = ('district', 'is_active')
+    list_filter = ('district__station', 'district', 'is_active')
     search_fields = ('name', 'district__name')
+
 
 @admin.register(MemberProfile)
 class MemberProfileAdmin(admin.ModelAdmin):

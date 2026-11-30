@@ -161,7 +161,8 @@ export default function TransactionsPage() {
                     <td className="px-6 py-4">
                       <span className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-full ${
                         tx.status === 'COMPLETED' ? 'bg-green-100 text-green-700' : 
-                        tx.status === 'PENDING' ? 'bg-orange-100 text-orange-700' : 
+                        tx.status === 'PENDING' ? 'bg-orange-100 text-orange-700' :
+                        tx.status === 'REVIEW' ? 'bg-yellow-100 text-yellow-800' :
                         'bg-red-100 text-red-700'
                       }`}>
                         {tx.status}

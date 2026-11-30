@@ -6,3 +6,7 @@ __pycache__/
 .expo/
 
 backend/.env
+# Old nested repo history of mobile-app (kept as a backup)
+mobile-app/.git.bak/
+# Pre-redesign mobile screens, kept locally for reference (never committed)
+.legacy-mobile-backup/

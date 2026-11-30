@@ -1,28 +1,29 @@
-
-from django.utils.translation import gettext_lazy as _
-from pathlib import Path
 import os
+import sys
 from pathlib import Path
-from dotenv import load_dotenv
-import dj_database_url
 
-# Load environment variables from .env file
+import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
+from django.utils.translation import gettext_lazy as _
+from dotenv import load_dotenv
+
 load_dotenv()
 
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+TESTING = len(sys.argv) > 1 and sys.argv[1] == 'test'
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
-
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('SECRET_KEY', 'your-fallback-local-secret-key')
-
-# SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 
-ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+# A real secret key is mandatory outside local development.
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG or TESTING:
+        SECRET_KEY = 'insecure-local-development-key'
+    else:
+        raise ImproperlyConfigured('SECRET_KEY must be set when DEBUG is not True.')
+
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if h.strip()]
 
 
 # Application definition
@@ -45,12 +46,23 @@ INSTALLED_APPS = [
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'users.authentication.ExpiringTokenAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ],
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
-    'PAGE_SIZE': 10,
+    'PAGE_SIZE': 20,
+    'DEFAULT_THROTTLE_RATES': {
+        'otp_request': os.environ.get('OTP_REQUEST_RATE', '5/min'),
+        'otp_verify': os.environ.get('OTP_VERIFY_RATE', '10/min'),
+        'staff_login': os.environ.get('STAFF_LOGIN_RATE', '10/min'),
+    },
 }
+
+# API tokens stop working after this many hours; signing in again issues a new one.
+TOKEN_TTL_HOURS = int(os.environ.get('TOKEN_TTL_HOURS', str(24 * 30)))
 
 AUTH_USER_MODEL = 'users.CustomUser'
 
@@ -88,47 +100,41 @@ WSGI_APPLICATION = 'core.wsgi.application'
 
 
 # Database
-# https://docs.djangoproject.com/en/6.1/ref/settings/#databases
+# Tests always run on a throwaway SQLite database, never on the shared Postgres.
 
-DATABASES = {
-    'default': dj_database_url.config(
-        default='sqlite:///' + str(BASE_DIR / 'db.sqlite3'),
-        conn_max_age=600
-    )
-}
+if TESTING:
+    DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
+else:
+    DATABASES = {
+        'default': dj_database_url.config(
+            default='sqlite:///' + str(BASE_DIR / 'db.sqlite3'),
+            conn_max_age=600,
+        )
+    }
 
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Only the listed web origins may call the API from a browser.
+# Native mobile apps are not affected by CORS.
 CORS_ALLOWED_ORIGINS = [
-    origin.strip() for origin in os.environ.get('CORS_ALLOWED_ORIGINS', 'http://localhost:3000').split(',') if origin.strip()
+    origin.strip()
+    for origin in os.environ.get('CORS_ALLOWED_ORIGINS', 'http://localhost:3000').split(',')
+    if origin.strip()
 ]
 
-# Password validation
-# https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
-
 AUTH_PASSWORD_VALIDATORS = [
-    {
-        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
-    },
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
 
 # Internationalization
-# https://docs.djangoproject.com/en/6.1/topics/i18n/
 
 LANGUAGE_CODE = 'en-us'
-
 TIME_ZONE = 'Africa/Nairobi'
-
 USE_I18N = True
-
 USE_TZ = True
 
 LANGUAGES = [
@@ -136,28 +142,59 @@ LANGUAGES = [
     ('sw', _('Swahili')),
 ]
 
-LOCALE_PATHS = [
-    BASE_DIR / 'locale',
-]
+LOCALE_PATHS = [BASE_DIR / 'locale']
 
 
-# Static files (CSS, JavaScript, Images)
-# https://docs.djangoproject.com/en/6.1/howto/static-files/
+# Static files
 
 STATIC_URL = 'static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+STATICFILES_DIRS = [BASE_DIR / 'static']
+
+# Logo printed on receipts and statements (shipped with the backend).
+RECEIPT_LOGO_PATH = BASE_DIR / 'static' / 'img' / 'logo.png'
+
+CONFERENCE_NAME = os.environ.get('CONFERENCE_NAME', 'Nyamira Conference')
+CONFERENCE_ADDRESS = os.environ.get('CONFERENCE_ADDRESS', 'P.O. Box 285, Nyamira')
 
 
-# Email
-# https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
+# Sign-in
+# Until an SMS provider is connected every code is this fixed value.
+OTP_TEST_CODE = os.environ.get('OTP_TEST_CODE', '1234')
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+
+# Payments
+
+PAYMENT_PROVIDER = os.environ.get('PAYMENT_PROVIDER', 'paystack')
+PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
+PAYSTACK_BASE_URL = os.environ.get('PAYSTACK_BASE_URL', 'https://api.paystack.co')
+PAYMENT_HTTP_TIMEOUT = int(os.environ.get('PAYMENT_HTTP_TIMEOUT', '20'))
+
+GIFT_MIN_AMOUNT = int(os.environ.get('GIFT_MIN_AMOUNT', '10'))
+GIFT_MAX_AMOUNT = int(os.environ.get('GIFT_MAX_AMOUNT', '250000'))
+
+# While the app polls, a gift still pending after this many seconds is checked
+# directly with the gateway (at most once per PAYMENT_RECHECK_INTERVAL seconds).
+PAYMENT_VERIFY_AFTER_SECONDS = int(os.environ.get('PAYMENT_VERIFY_AFTER_SECONDS', '30'))
+PAYMENT_RECHECK_INTERVAL = int(os.environ.get('PAYMENT_RECHECK_INTERVAL', '10'))
+# A gift the gateway still has no answer for after this long is marked failed.
+PAYMENT_EXPIRE_MINUTES = int(os.environ.get('PAYMENT_EXPIRE_MINUTES', '30'))
+
+
+# Production hardening
+
+if not DEBUG and not TESTING:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'loggers': {
+        'payments': {'handlers': ['console'], 'level': 'INFO'},
+        'users': {'handlers': ['console'], 'level': 'INFO'},
     },
 }
-
-PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY')
-
-# CORS Configuration
-CORS_ALLOW_ALL_ORIGINS = True

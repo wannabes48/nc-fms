@@ -3,6 +3,7 @@ import { useState, useEffect } from 'react';
 import { useSession } from 'next-auth/react';
 import { Plus, Edit2, Trash2, X, Wallet } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { canManageFunds } from '@/lib/roles';
 
 export default function FundsPage() {
   const { data: session } = useSession();
@@ -17,8 +18,8 @@ export default function FundsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
-    // Strict RBAC: Kick out local clerks
-    if (session?.user?.role && session.user.role !== 'CONFERENCE_ADMIN') {
+    // Only the conference admin and treasurer manage funds
+    if (session?.user?.role && !canManageFunds(session.user.role)) {
       router.push('/dashboard');
       return;
     }

@@ -2,252 +2,61 @@
 <html>
 <head>
 <meta charset="UTF-8" />
-<title>Receipt {{ referenceNumber }}</title>
+<title>Receipt {{ tx.paystack_reference }}</title>
 <style>
-  @page {
-    size: 148mm 105mm; /* A6 landscape */
-    margin: 0;
-  }
-  body {
-    margin: 0;
-    font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
-    background: #FAF9F6;
-    color: #232420;
-  }
-  .paperReceipt {
-    background: #ffffff;
-    border: 1px solid #E4E1D8;
-    border-radius: 8px;
-    padding: 24px;
-    margin: 10px;
-    width: 130mm;
-    min-height: 85mm;
-  }
-  .header {
-    width: 100%;
-    margin-bottom: 24px;
-  }
-  .headerLeft {
-    float: left;
-    width: 70%;
-  }
-  .logo {
-    width: 50px;
-    height: 50px;
-    float: left;
-    margin-right: 16px;
-  }
-  .header-text {
-    float: left;
-  }
-  .headerTitle {
-    font-size: 16px;
-    font-weight: bold;
-    color: #1B5E3B;
-    margin: 0 0 4px 0;
-  }
-  .headerSubtitle {
-    font-size: 14px;
-    font-weight: bold;
-    color: #0F6E56;
-    margin: 0 0 2px 0;
-  }
-  .headerAddress {
-    font-size: 12px;
-    color: #6B6A62;
-    margin: 0;
-  }
-  .stampBox {
-    float: right;
-    border: 2px solid #C0392B;
-    padding: 8px 12px;
-    border-radius: 4px;
-    text-align: center;
-    width: 20%;
-  }
-  .stampNC {
-    font-size: 16px;
-    font-weight: bold;
-    color: #C0392B;
-    margin: 0 0 4px 0;
-  }
-  .stampSerial {
-    font-size: 10px;
-    font-weight: bold;
-    color: #C0392B;
-    margin: 0;
-  }
-  .clear {
-    clear: both;
-  }
-  .dottedLineContainer {
-    width: 100%;
-    margin-bottom: 16px;
-    padding-top: 5px;
-  }
-  .labelBold {
-    font-size: 12px;
-    font-weight: bold;
-    color: #232420;
-    text-transform: uppercase;
-    display: inline-block;
-    width: 100px;
-  }
-  .dottedFill {
-    display: inline-block;
-    border-bottom: 1px dotted #E4E1D8;
-    width: 350px;
-    padding-bottom: 2px;
-  }
-  .fillValue {
-    font-size: 14px;
-    color: #1B5E3B;
-    font-weight: bold;
-  }
-  table.table {
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 16px;
-  }
-  .tableRow {
-    border-bottom: 1px solid #E4E1D8;
-  }
-  .tableTotalRow td {
-    border-top: 2px solid #0F6E56;
-    border-bottom: 2px solid #0F6E56;
-    background: #FAF9F6;
-  }
-  td {
-    padding: 8px 4px;
-  }
-  .tdLabel {
-    width: 50%;
-  }
-  .tableLabelBold {
-    font-size: 12px;
-    font-weight: bold;
-    color: #232420;
-  }
-  .tdAmount {
-    width: 35%;
-    text-align: right;
-  }
-  .tableValue {
-    font-size: 14px;
-    font-weight: bold;
-    color: #1B5E3B;
-  }
-  .tdCurrency {
-    width: 15%;
-    text-align: right;
-  }
-  .tableCurrency {
-    font-size: 12px;
-    color: #6B6A62;
-  }
-  .footerRow {
-    width: 100%;
-    margin-top: 20px;
-  }
-  .footerField {
-    float: left;
-    width: 30%;
-    margin-right: 3%;
-  }
-  .footerField.last {
-    margin-right: 0;
-  }
-  .footerField .labelBold {
-    width: auto;
-    margin-right: 8px;
-  }
-  .footerField .dottedFill {
-    width: auto;
-    min-width: 80px;
-  }
+  @page { size: a5 portrait; margin: 14mm 12mm; }
+  body { font-family: Helvetica, Arial, sans-serif; color: #1C1D1A; font-size: 10pt; }
+  .muted { color: #5F5E57; }
+  .green { color: #0F6E56; }
+  table { width: 100%; border-collapse: collapse; }
+  .head td { vertical-align: middle; }
+  .title { font-size: 13pt; font-weight: bold; }
+  .badge { font-size: 9pt; font-weight: bold; letter-spacing: 1px; color: #0F6E56; }
+  .meta td { padding: 4px 0; font-size: 9.5pt; }
+  .meta .label { color: #5F5E57; width: 34%; }
+  .lines th { text-align: left; font-size: 9pt; color: #5F5E57; border-bottom: 1px solid #CFCBBF; padding: 6px 0; }
+  .lines td { padding: 7px 0; border-bottom: 1px solid #ECE9E0; }
+  .num { text-align: right; }
+  .total td { padding-top: 9px; font-size: 12pt; font-weight: bold; border-top: 2px solid #1C1D1A; border-bottom: none; }
+  .foot { margin-top: 18px; font-size: 8.5pt; color: #5F5E57; border-top: 1px dashed #CFCBBF; padding-top: 8px; }
 </style>
 </head>
 <body>
-  <div class="paperReceipt">
-    <!-- Header -->
-    <div class="header">
-      <div class="headerLeft">
-        <img src="{{ logo_path }}" class="logo" />
-        <div class="header-text">
-          <p class="headerTitle">Seventh Day Adventist Church</p>
-          <p class="headerSubtitle">Nyamira Conference</p>
-          <p class="headerAddress">P.O.Box 285 Nyamira</p>
-        </div>
-      </div>
-      <div class="stampBox">
-        <p class="stampNC">NC</p>
-        <p class="stampSerial">{{ referenceNumber }}</p>
-      </div>
-      <div class="clear"></div>
-    </div>
+  <table class="head">
+    <tr>
+      {% if logo_path %}<td style="width: 52px;"><img src="{{ logo_path }}" width="44" height="44" /></td>{% endif %}
+      <td>
+        <div class="title">Seventh-day Adventist Church</div>
+        <div class="muted">{{ conference_name }} &middot; {{ conference_address }}</div>
+      </td>
+      <td class="num"><span class="badge">OFFICIAL RECEIPT</span></td>
+    </tr>
+  </table>
 
-    <!-- Name Line -->
-    <div class="dottedLineContainer">
-      <span class="labelBold">NAME</span>
-      <span class="dottedFill"><span class="fillValue">{{ memberName }}</span></span>
-    </div>
+  <br />
+  <table class="meta">
+    <tr><td class="label">Received from</td><td><b>{{ member_name }}</b> ({{ phone }})</td></tr>
+    <tr><td class="label">Church</td><td>{{ church_name }}{% if district_name %}, {{ district_name }} District{% endif %}</td></tr>
+    <tr><td class="label">Date</td><td>{{ date|date:"j F Y, H:i" }}</td></tr>
+    <tr><td class="label">M-Pesa code</td><td><b>{{ tx.mpesa_receipt_number|default:"—" }}</b></td></tr>
+    <tr><td class="label">Receipt no.</td><td>{{ tx.paystack_reference }}</td></tr>
+  </table>
 
-    <!-- Categories Table -->
-    <table class="table">
-      <tr class="tableRow">
-        <td class="tdLabel"><span class="tableLabelBold">Tithe 10%</span></td>
-        <td class="tdAmount"><span class="tableValue">{{ amounts.tithe }}</span></td>
-        <td class="tdCurrency"><span class="tableCurrency">KSh</span></td>
-      </tr>
-      <tr class="tableRow">
-        <td class="tdLabel"><span class="tableLabelBold">Combined Offering</span></td>
-        <td class="tdAmount"><span class="tableValue">{{ amounts.combinedOffering }}</span></td>
-        <td class="tdCurrency"><span class="tableCurrency">KSh</span></td>
-      </tr>
-      <tr class="tableRow">
-        <td class="tdLabel"><span class="tableLabelBold">Camp Meeting Offering</span></td>
-        <td class="tdAmount"><span class="tableValue">{{ amounts.campMeeting }}</span></td>
-        <td class="tdCurrency"><span class="tableCurrency">KSh</span></td>
-      </tr>
-      <tr class="tableRow">
-        <td class="tdLabel"><span class="tableLabelBold">Others</span></td>
-        <td class="tdAmount"><span class="tableValue">{{ amounts.others }}</span></td>
-        <td class="tdCurrency"><span class="tableCurrency">KSh</span></td>
-      </tr>
-      <tr class="tableRow">
-        <td class="tdLabel"><span class="tableLabelBold"> </span></td>
-        <td class="tdAmount"><span class="tableValue"> </span></td>
-        <td class="tdCurrency"><span class="tableCurrency"> </span></td>
-      </tr>
-      <tr class="tableRow tableTotalRow">
-        <td class="tdLabel"><span class="tableLabelBold" style="text-align: right;">TOTAL</span></td>
-        <td class="tdAmount"><span class="tableValue">{{ amounts.total }}</span></td>
-        <td class="tdCurrency"><span class="tableCurrency">KSh</span></td>
-      </tr>
-    </table>
+  <br />
+  <table class="lines">
+    <tr><th>Fund</th><th class="num">Amount ({{ tx.currency }})</th></tr>
+    {% for a in allocations %}
+    <tr>
+      <td>{{ a.category.name }}{% if a.custom_description %} <span class="muted">&mdash; {{ a.custom_description }}</span>{% endif %}</td>
+      <td class="num">{{ a.amount|floatformat:"2g" }}</td>
+    </tr>
+    {% endfor %}
+    <tr class="total"><td>Total</td><td class="num">{{ tx.total_amount|floatformat:"2g" }}</td></tr>
+  </table>
+  <p class="muted">In words: {{ amount_words }}</p>
 
-    <!-- Amount in words -->
-    <div class="dottedLineContainer">
-      <span class="labelBold">Amount in words</span>
-      <span class="dottedFill"><span class="fillValue">{{ amountInWords }}</span></span>
-    </div>
-
-    <!-- Footer Line -->
-    <div class="footerRow">
-      <div class="footerField">
-        <span class="labelBold">CHURCH</span>
-        <span class="dottedFill"><span class="fillValue">{{ churchName }}</span></span>
-      </div>
-      <div class="footerField">
-        <span class="labelBold">Treasurer</span>
-        <span class="dottedFill"><span class="fillValue">System</span></span>
-      </div>
-      <div class="footerField last">
-        <span class="labelBold">Date</span>
-        <span class="dottedFill"><span class="fillValue">{{ date }}</span></span>
-      </div>
-      <div class="clear"></div>
-    </div>
+  <div class="foot">
+    Issued electronically by the {{ conference_name }} treasury. Thank you for your faithfulness.
   </div>
 </body>
 </html>

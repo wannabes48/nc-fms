@@ -6,6 +6,7 @@ import { useSession, signOut } from 'next-auth/react';
 import { LayoutDashboard, FileSpreadsheet, Wallet, Users, Church, LogOut, ShieldAlert } from 'lucide-react';
 import LanguageSelector from '@/components/LanguageSelector';
 import Image from 'next/image';
+import { canManageFunds, isConferenceAdmin, ROLE_LABELS, type StaffRole } from '@/lib/roles';
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -26,15 +27,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }
 
   // Extract user role and scoping details from NextAuth session
-  const userRole = session?.user?.role; // 'CONFERENCE_ADMIN' or 'LOCAL_CLERK'
-  const scopeName = session?.user?.church || session?.user?.role || 'Nyamira Conference';
+  const userRole = session?.user?.role;
+  const scopeName = session?.user?.church
+    || (userRole ? ROLE_LABELS[userRole as StaffRole] : undefined)
+    || 'Nyamira Conference';
 
   const navItems = [
-    { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
-    { name: 'Transactions', href: '/transactions', icon: FileSpreadsheet },
-    { name: 'Fund Categories', href: '/funds', icon: Wallet, adminOnly: true },
-    { name: 'Organization', href: '/organization', icon: Church, adminOnly: true },
-    { name: 'Users', href: '/users', icon: Users, adminOnly: true },
+    { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, visible: true },
+    { name: 'Transactions', href: '/transactions', icon: FileSpreadsheet, visible: true },
+    { name: 'Fund Categories', href: '/funds', icon: Wallet, visible: canManageFunds(userRole) },
+    { name: 'Organization', href: '/organization', icon: Church, visible: isConferenceAdmin(userRole) },
+    { name: 'Users', href: '/users', icon: Users, visible: isConferenceAdmin(userRole) },
   ];
 
   return (
@@ -50,7 +53,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
           {navItems.map((item) => {
             // Hide admin-only items if the user is a Local Clerk
-            if (item.adminOnly && userRole !== 'CONFERENCE_ADMIN') return null;
+            if (!item.visible) return null;
             
             const isActive = pathname.startsWith(item.href);
             return (

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<title>Giving statement {{ year }}</title>
+<style>
+  @page { size: a4 portrait; margin: 16mm 14mm; }
+  body { font-family: Helvetica, Arial, sans-serif; color: #1C1D1A; font-size: 10pt; }
+  .muted { color: #5F5E57; }
+  table { width: 100%; border-collapse: collapse; }
+  .title { font-size: 15pt; font-weight: bold; }
+  h2 { font-size: 11pt; margin: 18px 0 6px; }
+  th { text-align: left; font-size: 9pt; color: #5F5E57; border-bottom: 1px solid #CFCBBF; padding: 6px 4px; }
+  td { padding: 6px 4px; border-bottom: 1px solid #ECE9E0; }
+  .num { text-align: right; }
+  .total td { font-weight: bold; border-top: 2px solid #1C1D1A; border-bottom: none; }
+</style>
+</head>
+<body>
+  <table>
+    <tr>
+      {% if logo_path %}<td style="width: 56px; border: none;"><img src="{{ logo_path }}" width="48" height="48" /></td>{% endif %}
+      <td style="border: none;">
+        <div class="title">Giving statement {{ year }}</div>
+        <div class="muted">Seventh-day Adventist Church &middot; {{ conference_name }} &middot; {{ conference_address }}</div>
+      </td>
+    </tr>
+  </table>
+
+  <p><b>{{ member_name }}</b> &middot; {{ phone }} &middot; {{ church_name }}</p>
+  <p class="muted">Received gifts from 1 January to 31 December {{ year }}. {{ summary.count }} gift{{ summary.count|pluralize }}.</p>
+
+  <h2>By fund</h2>
+  <table>
+    <tr><th>Fund</th><th class="num">Amount (KES)</th></tr>
+    {% for c in summary.by_category %}
+    <tr><td>{{ c.name }}</td><td class="num">{{ c.total|floatformat:"2g" }}</td></tr>
+    {% endfor %}
+    <tr class="total"><td>Total</td><td class="num">{{ summary.total|floatformat:"2g" }}</td></tr>
+  </table>
+
+  <h2>Every gift</h2>
+  <table>
+    <tr><th>Date</th><th>M-Pesa code</th><th>Church</th><th>Funds</th><th class="num">Amount (KES)</th></tr>
+    {% for tx in transactions %}
+    <tr>
+      <td>{{ tx.paid_at|default:tx.created_at|date:"j M Y" }}</td>
+      <td>{{ tx.mpesa_receipt_number|default:"—" }}</td>
+      <td>{{ tx.local_church.name|default:"—" }}</td>
+      <td>{% for a in tx.allocations.all %}{{ a.category.name }}{% if not forloop.last %}, {% endif %}{% endfor %}</td>
+      <td class="num">{{ tx.total_amount|floatformat:"2g" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  <p class="muted" style="margin-top: 18px;">Generated {{ generated_at|date:"j F Y, H:i" }}. Issued electronically by the {{ conference_name }} treasury.</p>
+</body>
+</html>

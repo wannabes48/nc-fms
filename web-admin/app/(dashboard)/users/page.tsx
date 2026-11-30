@@ -4,28 +4,32 @@ import { useSession } from 'next-auth/react';
 import { Plus, Shield, User, X, Mail, Phone } from 'lucide-react';
 import { CustomSelect } from '@/components/ui/CustomSelect';
 import { useRouter } from 'next/navigation';
+import { ROLE_LABELS, isConferenceAdmin, type StaffRole } from '@/lib/roles';
 
 export default function UsersPage() {
   const { data: session } = useSession();
   const router = useRouter();
   const [staff, setStaff] = useState<any[]>([]);
   const [churches, setChurches] = useState<any[]>([]);
+  const [districts, setDistricts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [formData, setFormData] = useState({
     first_name: '', last_name: '', email: '', phone_number: '', 
-    password: '', role: 'LOCAL_CLERK', church_id: ''
+    password: '', role: 'LOCAL_CLERK', church_id: '', district_id: ''
   });
+  const [formError, setFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
-    if (session?.user?.role && session.user.role !== 'CONFERENCE_ADMIN') {
+    if (session?.user?.role && !isConferenceAdmin(session.user.role)) {
       router.push('/dashboard');
       return;
     }
     fetchStaff();
     fetchChurches();
+    fetchDistricts();
   }, [session, router]);
 
   const fetchStaff = async () => {
@@ -44,9 +48,16 @@ export default function UsersPage() {
     setChurches(data.results || data);
   };
 
+  const fetchDistricts = async () => {
+    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/districts/`);
+    const data = await res.json();
+    setDistricts(data.results || data);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
+    setFormError('');
     try {
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/staff/`, {
         method: 'POST',
@@ -59,10 +70,12 @@ export default function UsersPage() {
 
       if (res.ok) {
         setIsModalOpen(false);
-        setFormData({ first_name: '', last_name: '', email: '', phone_number: '', password: '', role: 'LOCAL_CLERK', church_id: '' });
+        setFormData({ first_name: '', last_name: '', email: '', phone_number: '', password: '', role: 'LOCAL_CLERK', church_id: '', district_id: '' });
         fetchStaff();
       } else {
-        console.error('Failed to create staff');
+        const err = await res.json().catch(() => ({}));
+        const first = err && typeof err === 'object' ? Object.values(err)[0] : null;
+        setFormError(Array.isArray(first) ? String(first[0]) : (err.error || 'Could not create this staff member.'));
       }
     } catch (error) {
       console.error('Error creating staff', error);
@@ -111,10 +124,10 @@ export default function UsersPage() {
                 </td>
                 <td className="px-6 py-4">
                   <span className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-full ${
-                    user.role === 'CONFERENCE_ADMIN' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'
+                    user.role === 'CONFERENCE_ADMIN' ? 'bg-purple-100 text-purple-700' : user.role === 'CONFERENCE_TREASURER' ? 'bg-emerald-100 text-emerald-700' : user.role === 'DISTRICT_PASTOR' ? 'bg-amber-100 text-amber-800' : 'bg-blue-100 text-blue-700'
                   }`}>
                     <Shield className="w-3 h-3 inline mr-1" />
-                    {user.role.replace('_', ' ')}
+                    {ROLE_LABELS[user.role as StaffRole] || user.role}
                   </span>
                 </td>
                 <td className="px-6 py-4 font-medium text-[#232420]">{user.church_name}</td>
@@ -175,8 +188,10 @@ export default function UsersPage() {
                   value={formData.role} 
                   onChange={val => setFormData({...formData, role: val})} 
                   options={[
-                    { value: 'LOCAL_CLERK', label: 'Local Clerk' },
-                    { value: 'CONFERENCE_ADMIN', label: 'Conference Admin' }
+                    { value: 'LOCAL_CLERK', label: ROLE_LABELS.LOCAL_CLERK },
+                    { value: 'DISTRICT_PASTOR', label: ROLE_LABELS.DISTRICT_PASTOR },
+                    { value: 'CONFERENCE_TREASURER', label: ROLE_LABELS.CONFERENCE_TREASURER },
+                    { value: 'CONFERENCE_ADMIN', label: ROLE_LABELS.CONFERENCE_ADMIN }
                   ]}
                 />
               </div>
@@ -192,6 +207,20 @@ export default function UsersPage() {
                   />
                 </div>
               )}
+
+              {formData.role === 'DISTRICT_PASTOR' && (
+                <div>
+                  <label className="block text-sm font-medium text-[#232420] mb-1">Assign District</label>
+                  <CustomSelect 
+                    value={formData.district_id} 
+                    onChange={val => setFormData({...formData, district_id: val})} 
+                    placeholder="Select District..."
+                    options={districts.map(d => ({ value: String(d.id), label: d.station_name ? `${d.name} (${d.station_name})` : d.name }))}
+                  />
+                </div>
+              )}
+
+              {formError && <p className="text-sm text-red-700">{formError}</p>}
 
               <div className="pt-4 flex gap-3">
                 <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2 border border-[#E4E1D8] rounded-[8px] font-medium text-[#232420] hover:bg-[#FAF9F6]">Cancel</button>
