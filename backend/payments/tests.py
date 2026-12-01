@@ -122,20 +122,6 @@ class AuthTests(Fixtures):
         self.assertEqual(r.data['station_name'], 'Nyamira Station')
         self.assertEqual(r.data['email'], 'g@example.com')
 
-    def test_staff_login_returns_role(self):
-        self.make_staff('254700000001', StaffRole.Role.DISTRICT_PASTOR, district=self.district, email='pastor@x.org')
-        r = APIClient().post('/api/auth/staff-login/', {'email': 'pastor@x.org', 'password': 'longpassword1'}, format='json')
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.data['role'], 'DISTRICT_PASTOR')
-        self.assertEqual(r.data['church'], 'Nyamira District')
-
-    def test_member_cannot_staff_login(self):
-        self.member.email = 'm@x.org'
-        self.member.set_password('longpassword1')
-        self.member.save()
-        r = APIClient().post('/api/auth/staff-login/', {'email': 'm@x.org', 'password': 'longpassword1'}, format='json')
-        self.assertEqual(r.status_code, 401)
-
 
 @override_settings(PAYSTACK_SECRET_KEY=SECRET)
 class GiftTests(Fixtures):

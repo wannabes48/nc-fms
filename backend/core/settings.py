@@ -46,6 +46,9 @@ INSTALLED_APPS = [
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
+        # Staff on the web dashboard: "Authorization: Bearer <Supabase access token>"
+        'users.authentication.SupabaseJWTAuthentication',
+        # Members on the mobile app: "Authorization: Token <key>"
         'users.authentication.ExpiringTokenAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ],
@@ -57,7 +60,6 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'otp_request': os.environ.get('OTP_REQUEST_RATE', '5/min'),
         'otp_verify': os.environ.get('OTP_VERIFY_RATE', '10/min'),
-        'staff_login': os.environ.get('STAFF_LOGIN_RATE', '10/min'),
     },
 }
 
@@ -105,12 +107,20 @@ WSGI_APPLICATION = 'core.wsgi.application'
 if TESTING:
     DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
 else:
+    # Persistent connections default OFF. Supabase's pooler caps clients (15 in session
+    # mode), and `runserver` starts a thread per request, so with CONN_MAX_AGE > 0 every
+    # thread strands an open connection until the pool is exhausted (EMAXCONNSESSION).
+    # Set DB_CONN_MAX_AGE (seconds) only under a server with a fixed worker pool.
     DATABASES = {
         'default': dj_database_url.config(
             default='sqlite:///' + str(BASE_DIR / 'db.sqlite3'),
-            conn_max_age=600,
+            conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '0')),
+            conn_health_checks=True,
         )
     }
+    # Supabase transaction-mode pooler (port 6543) can't hold server-side cursors.
+    if DATABASES['default'].get('PORT') in (6543, '6543'):
+        DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -158,7 +168,14 @@ CONFERENCE_NAME = os.environ.get('CONFERENCE_NAME', 'Nyamira Conference')
 CONFERENCE_ADDRESS = os.environ.get('CONFERENCE_ADDRESS', 'P.O. Box 285, Nyamira')
 
 
-# Sign-in
+# Staff sign-in (web dashboard) uses Supabase Auth.
+SUPABASE_URL = os.environ.get('SUPABASE_URL', '').rstrip('/')
+# Only needed if the project still signs tokens with the legacy shared secret (HS256).
+SUPABASE_JWT_SECRET = os.environ.get('SUPABASE_JWT_SECRET', '')
+# Service role / secret key: lets the API create sign-in accounts for new staff. Never expose it.
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
+
+# Member sign-in (mobile app)
 # Until an SMS provider is connected every code is this fixed value.
 OTP_TEST_CODE = os.environ.get('OTP_TEST_CODE', '1234')
 

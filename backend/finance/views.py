@@ -9,7 +9,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from users.audit import AuditedModelMixin
-from users.permissions import CanManageFunds, is_conference_level
+from users.audit import record, snapshot
+from users.permissions import CanManageFunds, get_role
 
 from .models import OfferingCategory, Transaction
 from .serializers import AdminCategorySerializer, MemberCategorySerializer, TransactionSerializer
@@ -25,8 +26,8 @@ def member_church(user):
 # ---------- Categories ----------
 
 class CategoryListCreateView(AuditedModelMixin, generics.ListCreateAPIView):
-    """GET: members see the funds open to their church today; the treasurer sees all.
-    POST: treasurer/admin only."""
+    """GET: members see the funds open to their church today; staff see every fund
+    (read-only unless treasurer/admin). POST: treasurer/admin only."""
     pagination_class = None
 
     def get_permissions(self):
@@ -34,13 +35,16 @@ class CategoryListCreateView(AuditedModelMixin, generics.ListCreateAPIView):
             return [CanManageFunds()]
         return [permissions.IsAuthenticated()]
 
+    def _staff_view(self):
+        return get_role(self.request.user) is not None and self.request.query_params.get('view') != 'member'
+
     def get_serializer_class(self):
-        if is_conference_level(self.request.user):
+        if self.request.method == 'POST' or self._staff_view():
             return AdminCategorySerializer
         return MemberCategorySerializer
 
     def get_queryset(self):
-        if is_conference_level(self.request.user) and self.request.query_params.get('view') != 'member':
+        if self._staff_view():
             return OfferingCategory.objects.select_related('station', 'district', 'church').all()
         return OfferingCategory.objects.available_for(member_church(self.request.user))
 
@@ -53,7 +57,6 @@ class CategoryDetailView(AuditedModelMixin, generics.RetrieveUpdateDestroyAPIVie
     def perform_destroy(self, instance):
         # A category that has received money is retired, not deleted, so history stays intact.
         if instance.allocations.exists():
-            from users.audit import record, snapshot
             before = snapshot(instance)
             instance.is_active = False
             instance.save(update_fields=['is_active', 'updated_at'])

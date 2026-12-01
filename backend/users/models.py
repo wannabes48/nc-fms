@@ -32,6 +32,8 @@ class CustomUser(AbstractUser):
     username = None
     phone_number = models.CharField(_('phone number'), max_length=15, unique=True)
     is_verified = models.BooleanField(default=False)
+    # Set once a staff member signs in to the web dashboard through Supabase Auth.
+    supabase_uid = models.UUIDField(_('Supabase user id'), null=True, blank=True, unique=True, editable=False)
 
     USERNAME_FIELD = 'phone_number'
     REQUIRED_FIELDS = []

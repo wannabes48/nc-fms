@@ -12,8 +12,9 @@ from rest_framework.views import APIView
 from users.audit import AuditedModelMixin, record, snapshot
 from users.authentication import issue_token
 from users.models import StaffRole
-from users.permissions import IsConferenceAdmin, ReadOnlyOrConferenceAdmin, get_role
+from users.permissions import IsConferenceAdmin, IsStaffMember, ReadOnlyOrConferenceAdmin, get_role
 from users.phone import InvalidPhoneNumber, format_phone_local, normalize_phone
+from users.supabase import SupabaseAdminError, create_auth_user, set_auth_user_banned
 
 from .models import District, LocalChurch, MemberProfile, Station
 from .serializers import DistrictSerializer, LocalChurchSerializer, StationSerializer
@@ -201,32 +202,37 @@ class LocalChurchViewSet(AuditedModelMixin, viewsets.ModelViewSet):
 
 # ---------- Staff ----------
 
-class StaffLoginView(APIView):
-    permission_classes = [permissions.AllowAny]
-    authentication_classes = []
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = 'staff_login'
+def staff_payload(user):
+    """Who a staff member is and what part of the conference they can see."""
+    staff_role = getattr(user, 'staff_role', None)
+    profile = getattr(user, 'profile', None)
+    church = staff_role.church if staff_role and staff_role.church_id else None
+    district = staff_role.district if staff_role and staff_role.district_id else (church.district if church else None)
+    return {
+        'id': user.id,
+        'email': user.email,
+        'phone_number': user.phone_number,
+        'first_name': profile.first_name if profile else '',
+        'last_name': profile.last_name if profile else '',
+        'name': (profile.full_name if profile else '') or user.email or user.phone_number,
+        'role': get_role(user) or 'NONE',
+        'scope_name': staff_role.scope_name if staff_role else settings.CONFERENCE_NAME,
+        'church_id': church.id if church else None,
+        'church_name': church.name if church else None,
+        'district_id': district.id if district else None,
+        'district_name': district.name if district else None,
+        'station_id': district.station_id if district else None,
+        'is_active': user.is_active,
+        'web_login_linked': user.supabase_uid is not None,
+    }
 
-    def post(self, request):
-        email = (request.data.get('email') or '').strip()
-        password = request.data.get('password') or ''
-        user = User.objects.filter(email__iexact=email, is_active=True).first() if email else None
 
-        role = get_role(user) if user and user.check_password(password) else None
-        if not role:
-            return Response({'error': 'Invalid credentials or not a staff member'}, status=status.HTTP_401_UNAUTHORIZED)
+class StaffMeView(APIView):
+    """GET /api/auth/me/ - the signed-in staff member's role and scope (used by the web dashboard)."""
+    permission_classes = [IsStaffMember]
 
-        token = issue_token(user)
-        staff_role = getattr(user, 'staff_role', None)
-        profile = getattr(user, 'profile', None)
-        return Response({
-            'token': token.key,
-            'role': role,
-            'name': (profile.full_name if profile else '') or user.email or user.phone_number,
-            'church': staff_role.scope_name if staff_role else settings.CONFERENCE_NAME,
-            'district_id': staff_role.district_id if staff_role else None,
-            'church_id': staff_role.church_id if staff_role else None,
-        })
+    def get(self, request):
+        return Response({**staff_payload(request.user), 'conference_name': settings.CONFERENCE_NAME})
 
 
 class StaffCreateSerializer(serializers.Serializer):
@@ -254,60 +260,71 @@ class StaffCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError(str(exc))
 
     def validate(self, attrs):
-        role = attrs['role']
-        church_id = attrs.get('church_id') or None
-        district_id = attrs.get('district_id') or None
-        if role == StaffRole.Role.LOCAL_CLERK:
-            if not church_id or not LocalChurch.objects.filter(id=church_id).exists():
-                raise serializers.ValidationError({'church_id': 'Choose the church this clerk serves.'})
-            district_id = None
-        elif role == StaffRole.Role.DISTRICT_PASTOR:
-            if not district_id or not District.objects.filter(id=district_id).exists():
-                raise serializers.ValidationError({'district_id': 'Choose the district this pastor serves.'})
-            church_id = None
-        else:
-            church_id = district_id = None
+        attrs['church_id'], attrs['district_id'] = resolve_scope(attrs['role'], attrs.get('church_id'), attrs.get('district_id'))
         if User.objects.filter(email__iexact=attrs['email']).exclude(phone_number=attrs['phone_number']).exists():
             raise serializers.ValidationError({'email': 'Another account already uses this email.'})
-        attrs['church_id'], attrs['district_id'] = church_id, district_id
         return attrs
 
 
+def resolve_scope(role, church_id, district_id):
+    """Check the church/district a role needs and drop the ones it doesn't."""
+    church_id, district_id = church_id or None, district_id or None
+    if role == StaffRole.Role.LOCAL_CLERK:
+        if not church_id or not LocalChurch.objects.filter(id=church_id).exists():
+            raise serializers.ValidationError({'church_id': 'Choose the church this clerk serves.'})
+        return church_id, None
+    if role == StaffRole.Role.DISTRICT_PASTOR:
+        if not district_id or not District.objects.filter(id=district_id).exists():
+            raise serializers.ValidationError({'district_id': 'Choose the district this pastor serves.'})
+        return None, district_id
+    return None, None
+
+
+class StaffUpdateSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=100, required=False)
+    last_name = serializers.CharField(max_length=100, required=False)
+    role = serializers.ChoiceField(choices=StaffRole.Role.choices, required=False)
+    church_id = serializers.IntegerField(required=False, allow_null=True)
+    district_id = serializers.IntegerField(required=False, allow_null=True)
+    is_active = serializers.BooleanField(required=False)
+
+    def to_internal_value(self, data):
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
+        for key in ('church_id', 'district_id'):
+            if data.get(key) == '':
+                data[key] = None
+        return super().to_internal_value(data)
+
+
 class StaffUserManagementView(APIView):
+    """GET/POST /api/staff/ - conference admins list and add staff."""
     permission_classes = [IsConferenceAdmin]
 
     def get(self, request):
         staff = User.objects.filter(is_staff=True).select_related(
-            'profile', 'staff_role__church', 'staff_role__district'
-        ).order_by('-is_superuser', 'email')
-        data = []
-        for s in staff:
-            profile = getattr(s, 'profile', None)
-            staff_role = getattr(s, 'staff_role', None)
-            data.append({
-                'id': s.id,
-                'phone_number': s.phone_number,
-                'email': s.email,
-                'first_name': profile.first_name if profile else '',
-                'last_name': profile.last_name if profile else '',
-                'role': get_role(s) or 'NONE',
-                'church_name': staff_role.scope_name if staff_role else settings.CONFERENCE_NAME,
-                'church_id': staff_role.church_id if staff_role else None,
-                'district_id': staff_role.district_id if staff_role else None,
-                'is_active': s.is_active,
-            })
-        return Response(data)
+            'profile', 'staff_role__church__district', 'staff_role__district'
+        ).order_by('-is_active', '-is_superuser', 'email')
+        return Response([staff_payload(s) for s in staff])
 
     def post(self, request):
         s = StaffCreateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         v = s.validated_data
+        try:
+            account = create_auth_user(v['email'], v['password'], f"{v['first_name']} {v['last_name']}")
+        except SupabaseAdminError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
         with transaction.atomic():
             user, _ = User.objects.get_or_create(phone_number=v['phone_number'])
             user.email = v['email']
             user.is_staff = True
+            user.is_active = True
             user.is_superuser = v['role'] == StaffRole.Role.CONFERENCE_ADMIN
+            # Lets conference admins also use the Django admin site at /admin/.
             user.set_password(v['password'])
+            if account.uid:
+                user.supabase_uid = account.uid
             user.save()
 
             profile, _ = MemberProfile.objects.get_or_create(user=user)
@@ -321,4 +338,57 @@ class StaffUserManagementView(APIView):
                 defaults={'role': v['role'], 'church_id': v['church_id'], 'district_id': v['district_id']},
             )
             record(request.user, 'create', staff_role, after=snapshot(staff_role))
-        return Response({'message': 'Staff created successfully', 'id': user.id}, status=status.HTTP_201_CREATED)
+        return Response(
+            {'message': 'Staff created successfully', 'id': user.id, 'auth_account': account.status},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class StaffUserDetailView(APIView):
+    """PATCH /api/staff/<id>/ - change a staff member's role, scope or name, or deactivate them."""
+    permission_classes = [IsConferenceAdmin]
+
+    def patch(self, request, pk):
+        user = User.objects.filter(pk=pk, is_staff=True).select_related('profile', 'staff_role').first()
+        if not user:
+            return Response({'error': 'Staff member not found.'}, status=status.HTTP_404_NOT_FOUND)
+        s = StaffUpdateSerializer(data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        v = s.validated_data
+        if user == request.user and (
+            v.get('is_active') is False
+            or v.get('role', StaffRole.Role.CONFERENCE_ADMIN) != StaffRole.Role.CONFERENCE_ADMIN
+        ):
+            return Response({'error': 'You cannot remove your own admin access.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        staff_role = getattr(user, 'staff_role', None)
+        before = {**(snapshot(staff_role) if staff_role else {}), 'is_active': str(user.is_active)}
+        with transaction.atomic():
+            if {'role', 'church_id', 'district_id'} & v.keys():
+                role = v.get('role') or (staff_role.role if staff_role else None)
+                if not role:
+                    raise serializers.ValidationError({'role': 'Choose a role.'})
+                church_id, district_id = resolve_scope(
+                    role,
+                    v.get('church_id', staff_role.church_id if staff_role else None),
+                    v.get('district_id', staff_role.district_id if staff_role else None),
+                )
+                staff_role, _ = StaffRole.objects.update_or_create(
+                    user=user, defaults={'role': role, 'church_id': church_id, 'district_id': district_id},
+                )
+                user.is_superuser = role == StaffRole.Role.CONFERENCE_ADMIN
+            if 'is_active' in v:
+                user.is_active = v['is_active']
+            user.save()
+            if 'first_name' in v or 'last_name' in v:
+                profile, _ = MemberProfile.objects.get_or_create(user=user)
+                profile.first_name = v.get('first_name', profile.first_name)
+                profile.last_name = v.get('last_name', profile.last_name)
+                profile.save()
+            if staff_role:
+                record(request.user, 'update', staff_role, before=before,
+                       after={**snapshot(staff_role), 'is_active': str(user.is_active)})
+        if 'is_active' in v and user.supabase_uid:
+            set_auth_user_banned(str(user.supabase_uid), banned=not user.is_active)
+        user.refresh_from_db()
+        return Response(staff_payload(user))

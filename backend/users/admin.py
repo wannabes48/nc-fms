@@ -5,11 +5,15 @@ from .models import AuditLog, CustomUser, StaffRole
 
 @admin.register(CustomUser)
 class CustomUserAdmin(admin.ModelAdmin):
-    list_display = ('phone_number', 'email', 'is_staff', 'is_superuser', 'is_active', 'date_joined')
+    list_display = ('phone_number', 'email', 'is_staff', 'is_superuser', 'is_active', 'has_web_login', 'date_joined')
     list_filter = ('is_staff', 'is_superuser', 'is_active')
     search_fields = ('phone_number', 'email', 'profile__first_name', 'profile__last_name')
     exclude = ('password', 'first_name', 'last_name', 'groups', 'user_permissions')
-    readonly_fields = ('last_login', 'date_joined')
+    readonly_fields = ('last_login', 'date_joined', 'supabase_uid')
+
+    @admin.display(boolean=True, description='Web login linked')
+    def has_web_login(self, obj):
+        return obj.supabase_uid is not None
 
 
 @admin.register(StaffRole)

@@ -1,27 +1,58 @@
 @import "tailwindcss";
-@config "../tailwind.config.ts";
 
-:root {
-  --background: #FAF9F6;
-  --foreground: #232420;
+/*
+ * Nyamira Conference theme. Brand colours are unchanged from the previous
+ * dashboard and match the mobile app: conference green, accent blue, warm paper.
+ */
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+
+  --color-primary: #0F6E56;
+  --color-primary-hover: #085041;
+  --color-primary-deep: #0A4A3A;
+  --color-primary-tint: #EEF6F3;
+  --color-primary-tint-border: #CFE3DC;
+  --color-on-deep-muted: #BFDCD2;
+
+  --color-accent: #185FA5;
+  --color-accent-tint: #EAF1F9;
+
+  --color-warning: #BA7517;
+  --color-warning-ink: #8A5A00;
+  --color-warning-tint: #FDF3DC;
+  --color-danger: #A32D2D;
+  --color-danger-tint: #FDECEA;
+
+  --color-bg: #FAF9F6;
+  --color-surface: #FFFFFF;
+  --color-surface-alt: #F6F5F0;
+  --color-border: #E4E1D8;
+  --color-border-strong: #CFCBBF;
+  --color-ink: #232420;
+  --color-muted: #6B6A62;
+  --color-faint: #8C8A80;
+
+  /* Chart series (validated for colour-blind separation) */
+  --color-series-tithe: #0F7A5C;
+  --color-series-offering: #C7821B;
+
+  --radius-card: 12px;
+  --radius-btn: 8px;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: "Valley Sans", sans-serif;
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html, body {
+  background: var(--color-bg);
+  color: var(--color-ink);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
   font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular { font-variant-numeric: tabular-nums; }
+
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }

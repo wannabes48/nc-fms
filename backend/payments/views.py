@@ -19,7 +19,10 @@ from rest_framework.views import APIView
 from finance.models import Transaction, TransactionAllocation
 from finance.serializers import InitiateGiftSerializer, TransactionSerializer
 from finance.views import member_church
-from users.permissions import IsStaffMember, scope_transactions
+from rest_framework.exceptions import NotFound
+
+from users.audit import record, snapshot
+from users.permissions import CanManageFunds, IsStaffMember, scope_transactions
 
 from . import services
 from .pdf import render_receipt
@@ -120,7 +123,7 @@ class PaystackWebhookView(APIView):
 
 # ---------- Staff: filters shared by list, export and analytics ----------
 
-def staff_transactions(request, default_status=None):
+def staff_transactions(request, default_status=None, apply_dates=True):
     qs = scope_transactions(request.user, Transaction.objects.all())
     p = request.query_params
 
@@ -142,6 +145,11 @@ def staff_transactions(request, default_status=None):
         if p.get(key, '').isdigit():
             qs = qs.filter(**{field: int(p[key])})
 
+    if p.get('category_id', '').isdigit():
+        qs = qs.filter(allocations__category_id=int(p['category_id'])).distinct()
+
+    if not apply_dates:
+        return qs
     date_from, date_to = parse_date(p.get('date_from') or ''), parse_date(p.get('date_to') or '')
     if date_from:
         qs = qs.filter(created_at__date__gte=date_from)
@@ -156,18 +164,88 @@ class StaffPagination(PageNumberPagination):
     max_page_size = 100
 
 
+ORDERING = {
+    'created_at': 'created_at', '-created_at': '-created_at',
+    'amount': 'total_amount', '-amount': '-total_amount',
+}
+
+
 class TransactionListView(ListAPIView):
+    """GET /api/transactions/?page=&page_size=&ordering=-created_at|created_at|-amount|amount
+    plus the filters in staff_transactions(). Paginated on the server; scoped to the caller's role."""
     serializer_class = TransactionSerializer
     permission_classes = [IsStaffMember]
     pagination_class = StaffPagination
 
     def get_queryset(self):
+        ordering = ORDERING.get(self.request.query_params.get('ordering', ''), '-created_at')
         return (
             staff_transactions(self.request)
             .select_related('local_church__district__station', 'user__profile')
             .prefetch_related('allocations__category')
-            .order_by('-created_at')
+            .order_by(ordering, '-id')
         )
+
+
+def scoped_transaction(request, reference):
+    tx = (
+        scope_transactions(request.user, Transaction.objects.all())
+        .select_related('local_church__district__station', 'user__profile')
+        .prefetch_related('allocations__category')
+        .filter(paystack_reference=reference)
+        .first()
+    )
+    if not tx:
+        raise NotFound('Transaction not found.')
+    return tx
+
+
+class StaffTransactionDetailView(APIView):
+    """GET /api/transactions/<reference>/ - one transaction, if it is in the caller's scope."""
+    permission_classes = [IsStaffMember]
+
+    def get(self, request, reference):
+        tx = scoped_transaction(request, reference)
+        return Response({**TransactionSerializer(tx).data, 'provider': tx.provider,
+                         'provider_reference': tx.provider_reference, 'last_checked_at': tx.last_checked_at})
+
+
+class TransactionRecheckView(APIView):
+    """POST /api/transactions/<reference>/recheck/ - ask the gateway for the true state now."""
+    permission_classes = [IsStaffMember]
+
+    def post(self, request, reference):
+        tx = scoped_transaction(request, reference)
+        tx = services.verify_and_apply(tx)
+        return Response({'status': tx.status, 'mpesa_receipt_number': tx.mpesa_receipt_number,
+                         'failure_reason': tx.failure_reason, 'last_checked_at': tx.last_checked_at})
+
+
+class TransactionResolveView(APIView):
+    """POST /api/transactions/<reference>/resolve/ {"status": "COMPLETED"|"FAILED", "note": "..."}
+
+    Settles a gift in REVIEW (money arrived but did not match). Treasurer/admin only, audited."""
+    permission_classes = [CanManageFunds]
+
+    def post(self, request, reference):
+        new_status = request.data.get('status')
+        note = (request.data.get('note') or '').strip()
+        if new_status not in (Status.COMPLETED, Status.FAILED):
+            return Response({'error': 'Choose COMPLETED or FAILED.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not note:
+            return Response({'error': 'Add a note explaining the decision.'}, status=status.HTTP_400_BAD_REQUEST)
+        tx = scoped_transaction(request, reference)
+        if tx.status != Status.REVIEW:
+            return Response({'error': 'Only transactions that need review can be resolved.'}, status=status.HTTP_400_BAD_REQUEST)
+        before = snapshot(tx, fields=['status', 'failure_reason'])
+        tx.status = new_status
+        tx.failure_reason = f'Resolved: {note}'[:255]
+        tx.gateway_response = {**(tx.gateway_response or {}), 'resolution': {
+            'by': request.user.pk, 'at': timezone.now().isoformat(), 'status': new_status, 'note': note,
+        }}
+        tx.save(update_fields=['status', 'failure_reason', 'gateway_response', 'updated_at'])
+        record(request.user, 'update', tx, before=before, after=snapshot(tx, fields=['status', 'failure_reason']))
+        return Response({'status': tx.status, 'failure_reason': tx.failure_reason})
 
 
 EXPORT_HEADER = [
@@ -291,10 +369,12 @@ class AnalyticsAPIView(APIView):
             rows = rows[:limit] if limit else rows
             return [{'id': r['group_id'], 'name': r['group_name'] or 'Unassigned', 'value': float(r['value']), 'gifts': r['gifts']} for r in rows]
 
-        # Weekly trend for the last 8 weeks, in two grouped queries.
+        # Weekly trend for the last 8 weeks, whatever period the KPIs cover
+        # (same scope and church/district/station filters, no date filter).
         start = timezone.now() - timedelta(weeks=8)
+        all_completed = staff_transactions(request, default_status=Status.COMPLETED, apply_dates=False).filter(status=Status.COMPLETED)
         weekly = (
-            allocations.filter(transaction__created_at__gte=start)
+            TransactionAllocation.objects.filter(transaction__in=all_completed, transaction__created_at__gte=start)
             .annotate(week=TruncWeek('transaction__created_at'))
             .values('week', 'category__kind')
             .annotate(total=Sum('amount'))
